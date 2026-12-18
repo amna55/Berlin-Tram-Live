@@ -32,7 +32,9 @@ aside{background:var(--panel);border-left:1px solid var(--line);padding:12px;ove
 <main><div id="map"></div><aside><div id="chips"></div><p class="mute" id="note"></p></aside></main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>
-const API="https://v6.bvg.transport.rest/radar", OVERPASS="https://overpass-api.de/api/interpreter";
+const CONFIG={bases:["https://v6.bvg.transport.rest","https://v6.vbb.transport.rest"]}; // add your own proxy URL first if needed
+let lastErr="";
+const OVERPASS="https://overpass-api.de/api/interpreter";
 const BOX={north:52.60,south:52.44,west:13.28,east:13.58}, POLL=10000;
 const map=L.map("map").setView([52.53,13.415],12);
 const dark=matchMedia("(prefers-color-scheme:dark)");
@@ -67,8 +69,10 @@ const live=new Map();let liveOK=false,fails=0;
 async function poll(){
   try{
     const q=new URLSearchParams({...BOX,results:512,duration:30,frames:1,polylines:false,suburban:false,subway:false,bus:false,ferry:false,express:false,regional:false});
-    const r=await fetch(API+"?"+q);if(!r.ok)throw new Error(r.status);
-    const j=await r.json(),now=performance.now(),seen=new Set();
+    let j,err;
+    for(const b of CONFIG.bases){try{const r=await fetch(b+"/radar?"+q);if(!r.ok)throw new Error(b.replace("https://","")+" → "+r.status+" "+(await r.text()).slice(0,120));j=await r.json();break}catch(e){err=e}}
+    if(!j)throw err;
+    const now=performance.now(),seen=new Set();
     (j.movements||[]).filter(m=>m.line&&m.line.product==="tram"&&m.location).forEach(m=>{
       const id=m.tripId,to=L.latLng(m.location.latitude,m.location.longitude);seen.add(id);
       let t=live.get(id);
@@ -81,8 +85,8 @@ async function poll(){
     $("upd").textContent="updated "+new Date().toLocaleTimeString("de-DE");
     $("note").textContent="Real positions from BVG/VBB, refreshed every 10 s and smoothed between updates.";
     chips();
-  }catch(e){fails++;if(fails>=2&&liveOK){liveOK=false;live.forEach(t=>map.removeLayer(t.mk));live.clear()}
-    if(!liveOK)startDemo()}
+  }catch(e){lastErr=e.message;fails++;if(fails>=2&&liveOK){liveOK=false;live.forEach(t=>map.removeLayer(t.mk));live.clear()}
+    if(!liveOK){startDemo();$("note").textContent="Demo mode. Live feed error: "+lastErr}}
 }
 function popup(m){const s=(m.nextStopovers||[])[0],d=s&&s.arrivalDelay;
   return `<b>${esc(m.line.name)}</b> towards ${esc(m.direction)}<br>${s?"Next: "+esc(s.stop&&s.stop.name):""}${d!=null?`<br>Delay: ${Math.round(d/60)} min`:""}`}
