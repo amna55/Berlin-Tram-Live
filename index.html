@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Berlin Tram Live Map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+:root{--bg:#f6f5f1;--panel:#fff;--text:#1b1b1b;--mute:#6b6b6b;--line:#d9d6cc}
+@media (prefers-color-scheme:dark){:root{--bg:#15181c;--panel:#1e2227;--text:#ececec;--mute:#9aa0a6;--line:#343a41}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:17px;margin:0}
+#status{font-size:12px;padding:2px 9px;border-radius:99px;background:var(--line);color:var(--text)}
+#status.live{background:#1f9d55;color:#fff}#status.demo{background:#c07a00;color:#fff}
+#clock{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+main{flex:1;display:grid;grid-template-columns:1fr 240px;min-height:0}
+@media(max-width:800px){main{grid-template-columns:1fr;grid-template-rows:1fr auto}}
+#map{min-height:360px;height:100%}
+aside{background:var(--panel);border-left:1px solid var(--line);padding:12px;overflow:auto;max-height:100%}
+.chip{display:inline-flex;align-items:center;gap:6px;margin:0 6px 6px 0;padding:3px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text);cursor:pointer;font:inherit}
+.chip.off{opacity:.4}
+.chip b{color:#fff;border-radius:4px;padding:0 6px;font-size:12px}
+.tb{color:#fff;font:700 11px system-ui;border-radius:10px;padding:2px 7px;text-align:center;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);white-space:nowrap}
+.mute{color:var(--mute);font-size:12px}
+</style>
+</head>
+<body>
+<header><h1>Berlin tram live map</h1><span id="status">connecting…</span><span class="mute" id="upd"></span><span id="clock"></span></header>
+<main><div id="map"></div><aside><div id="chips"></div><p class="mute" id="note"></p></aside></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const API="https://v6.bvg.transport.rest/radar", OVERPASS="https://overpass-api.de/api/interpreter";
+const BOX={north:52.60,south:52.44,west:13.28,east:13.58}, POLL=10000;
+const map=L.map("map").setView([52.53,13.415],12);
+const dark=matchMedia("(prefers-color-scheme:dark)");
+const attr='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a> | Data: BVG/VBB via transport.rest';
+let tiles;const setTiles=()=>{if(tiles)map.removeLayer(tiles);tiles=L.tileLayer(`https://{s}.basemaps.cartocdn.com/${dark.matches?"dark_all":"light_all"}/{z}/{x}/{y}{r}.png`,{attribution:attr,subdomains:"abcd",maxZoom:19}).addTo(map)};
+setTiles();dark.addEventListener("change",setTiles);
+const FIX={M1:"#d4351c",M2:"#8e44ad",M4:"#2f9e5b",M5:"#2a7ab8",M6:"#e67e22",M8:"#16a085",M10:"#c07a00",M13:"#c2185b",M17:"#5d6d7e"};
+const col=n=>FIX[n]||`hsl(${(parseInt(String(n).replace(/\D/g,""))||0)*47%360} 55% 42%)`;
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const icon=n=>L.divIcon({className:"",html:`<div class="tb" style="background:${col(n)}">${esc(n)}</div>`,iconSize:[36,20],iconAnchor:[18,10]});
+const $=id=>document.getElementById(id);
+const hidden=new Set(), counts={};
+const status=(t,c)=>{$("status").textContent=t;$("status").className=c||""};
+
+/* ---- track layer: tram lines from OpenStreetMap (Overpass), cached ---- */
+async function drawRoutes(){
+  let data;try{data=JSON.parse(localStorage.getItem("tramRoutes1")||"null")}catch{}
+  if(!data){
+    const q='[out:json][timeout:60];relation["route"="tram"](52.40,13.20,52.62,13.65);out geom;';
+    const r=await fetch(OVERPASS,{method:"POST",body:"data="+encodeURIComponent(q)});
+    data=await r.json();try{localStorage.setItem("tramRoutes1",JSON.stringify(data))}catch{}
+  }
+  const seen=new Set(), pane=map.createPane("tracks");pane.style.zIndex=350;
+  data.elements.forEach(rel=>{const ref=rel.tags&&rel.tags.ref;
+    rel.members.forEach(m=>{if(m.type!=="way"||!m.geometry||seen.has(m.ref))return;seen.add(m.ref);
+      L.polyline(m.geometry.map(g=>[g.lat,g.lon]),{color:col(ref),weight:3,opacity:.65,pane:"tracks"}).addTo(map)})});
+}
+drawRoutes().catch(()=>{});
+
+/* ---- live trams ---- */
+const live=new Map();let liveOK=false,fails=0;
+async function poll(){
+  try{
+    const q=new URLSearchParams({...BOX,results:512,duration:30,frames:1,polylines:false,suburban:false,subway:false,bus:false,ferry:false,express:false,regional:false});
+    const r=await fetch(API+"?"+q);if(!r.ok)throw new Error(r.status);
+    const j=await r.json(),now=performance.now(),seen=new Set();
+    (j.movements||[]).filter(m=>m.line&&m.line.product==="tram"&&m.location).forEach(m=>{
+      const id=m.tripId,to=L.latLng(m.location.latitude,m.location.longitude);seen.add(id);
+      let t=live.get(id);
+      if(!t){const mk=L.marker(to,{icon:icon(m.line.name)}).bindPopup(()=>popup(t.m));t={mk,from:to,to,t0:now,m};live.set(id,t);if(!hidden.has(m.line.name))mk.addTo(map)}
+      else{t.from=t.mk.getLatLng();t.to=to;t.t0=now;t.m=m}
+      t.seen=now});
+    live.forEach((t,id)=>{if(!seen.has(id)){map.removeLayer(t.mk);live.delete(id)}});
+    fails=0;if(!liveOK){liveOK=true;clearDemo()}
+    status(`live · ${live.size} trams`,"live");
+    $("upd").textContent="updated "+new Date().toLocaleTimeString("de-DE");
+    $("note").textContent="Real positions from BVG/VBB, refreshed every 10 s and smoothed between updates.";
+    chips();
+  }catch(e){fails++;if(fails>=2&&liveOK){liveOK=false;live.forEach(t=>map.removeLayer(t.mk));live.clear()}
+    if(!liveOK)startDemo()}
+}
+function popup(m){const s=(m.nextStopovers||[])[0],d=s&&s.arrivalDelay;
+  return `<b>${esc(m.line.name)}</b> towards ${esc(m.direction)}<br>${s?"Next: "+esc(s.stop&&s.stop.name):""}${d!=null?`<br>Delay: ${Math.round(d/60)} min`:""}`}
+
+/* ---- demo mode (used when the live API is unreachable) ---- */
+const DEMO=[
+{id:"M1",n:5,s:[[52.5685,13.4105],[52.5495,13.4147],[52.5410,13.4125],[52.5232,13.4020],[52.5205,13.3975]]},
+{id:"M5",n:6,s:[[52.5250,13.3669],[52.5232,13.4020],[52.5219,13.4132],[52.5300,13.4540],[52.5580,13.4990]]},
+{id:"M4",n:6,s:[[52.5232,13.4020],[52.5403,13.4258],[52.5330,13.4440],[52.5520,13.4960],[52.5705,13.5330]]},
+{id:"M10",n:5,s:[[52.5250,13.3669],[52.5321,13.3877],[52.5410,13.4125],[52.5275,13.4310],[52.5058,13.4486]]}];
+let demo=[],demoLines=[],demoOn=false,speed=30;
+function startDemo(){
+  if(demoOn)return;demoOn=true;
+  DEMO.forEach(D=>{D.pts=D.s.map(p=>L.latLng(p));D.cum=[0];for(let i=1;i<D.pts.length;i++)D.cum.push(D.cum[i-1]+D.pts[i].distanceTo(D.pts[i-1]));
+    demoLines.push(L.polyline(D.pts,{color:col(D.id),weight:4,opacity:.6}).addTo(map));
+    const len=D.cum.at(-1);
+    for(let k=0;k<D.n;k++){const dir=k%2?-1:1,s=Math.random()*len;
+      let idx=dir>0?D.cum.findIndex(c=>c>s):D.cum.reduce((a,c,i)=>c<s?i:a,0);
+      const mk=L.marker(D.pts[0],{icon:icon(D.id)}).addTo(map);
+      demo.push({D,s,dir,idx,dwell:0,f:.85+Math.random()*.3,mk})}});
+  status("demo mode (live feed unreachable)","demo");
+  $("note").textContent="Simulated trams on four lines. The page retries the live feed every minute.";
+  chips();
+}
+function clearDemo(){demo.forEach(t=>map.removeLayer(t.mk));demoLines.forEach(l=>map.removeLayer(l));demo=[];demoLines=[];demoOn=false}
+function stepDemo(t,dt){const D=t.D;if(t.dwell>0){t.dwell-=dt;return}
+  const tg=D.cum[t.idx],d=tg-t.s,mv=5.5*t.f*dt;
+  if(Math.abs(d)<=mv){t.s=tg;const end=t.idx===0||t.idx===D.cum.length-1;t.dwell=end?60:15+Math.random()*15;
+    if(t.idx===0&&t.dir<0||t.idx===D.cum.length-1&&t.dir>0)t.dir*=-1;t.idx=Math.min(D.cum.length-1,Math.max(0,t.idx+t.dir))}
+  else t.s+=Math.sign(d)*mv}
+function posDemo(t){const D=t.D;let i=1;while(i<D.cum.length-1&&D.cum[i]<t.s)i++;
+  const r=(t.s-D.cum[i-1])/(D.cum[i]-D.cum[i-1]),a=D.pts[i-1],b=D.pts[i];return L.latLng(a.lat+(b.lat-a.lat)*r,a.lng+(b.lng-a.lng)*r)}
+
+/* ---- legend chips ---- */
+function chips(){
+  const c={};(liveOK?[...live.values()].map(t=>t.m.line.name):demo.map(t=>t.D.id)).forEach(n=>c[n]=(c[n]||0)+1);
+  const names=Object.keys(c).sort((a,b)=>(parseInt(a.replace(/\D/g,""))||0)-(parseInt(b.replace(/\D/g,""))||0)||a.localeCompare(b));
+  $("chips").innerHTML="";
+  names.forEach(n=>{const b=document.createElement("button");b.className="chip"+(hidden.has(n)?" off":"");
+    b.innerHTML=`<b style="background:${col(n)}">${esc(n)}</b>${c[n]}`;
+    b.onclick=()=>{hidden.has(n)?hidden.delete(n):hidden.add(n);applyVis();chips()};$("chips").appendChild(b)})}
+function applyVis(){
+  live.forEach(t=>{const h=hidden.has(t.m.line.name);h?map.removeLayer(t.mk):t.mk.addTo(map)});
+  demo.forEach(t=>{hidden.has(t.D.id)?map.removeLayer(t.mk):t.mk.addTo(map)})}
+
+/* ---- animation loop ---- */
+let last=performance.now();
+(function frame(now){
+  const dt=Math.min(.1,(now-last)/1000);last=now;
+  live.forEach(t=>{const f=Math.min(1,(now-t.t0)/POLL),a=t.from,b=t.to;t.mk.setLatLng([a.lat+(b.lat-a.lat)*f,a.lng+(b.lng-a.lng)*f])});
+  if(demoOn){let r=dt*speed;while(r>0){const h=Math.min(r,2);demo.forEach(t=>stepDemo(t,h));r-=h}demo.forEach(t=>t.mk.setLatLng(posDemo(t)))}
+  $("clock").textContent=new Date().toLocaleTimeString("de-DE",{timeZone:"Europe/Berlin"});
+  requestAnimationFrame(frame)})(last);
+poll();setInterval(poll,POLL);
+</script>
+</body>
+</html>
