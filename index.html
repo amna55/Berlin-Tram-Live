@@ -51,21 +51,55 @@ const $=id=>document.getElementById(id);
 const hidden=new Set(), counts={};
 const status=(t,c)=>{$("status").textContent=t;$("status").className=c||""};
 
-/* ---- track layer: tram lines from OpenStreetMap (Overpass), cached ---- */
-async function drawRoutes(){
-  let data;try{data=JSON.parse(localStorage.getItem("tramRoutes1")||"null")}catch{}
-  if(!data){
-    const q='[out:json][timeout:60];relation["route"="tram"](52.40,13.20,52.62,13.65);out geom;';
-    const r=await fetch(OVERPASS,{method:"POST",body:"data="+encodeURIComponent(q)});
-    data=await r.json();try{localStorage.setItem("tramRoutes1",JSON.stringify(data))}catch{}
+/* ---- track layer: OSM tram relations (Overpass mirrors), falling back to route shapes from the BVG feed ---- */
+const MIRRORS=["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter","https://overpass.private.coffee/api/interpreter"];
+async function fromOverpass(){
+  try{const c=JSON.parse(localStorage.getItem("tramRoutes2")||"null");if(c&&c.length)return c}catch{}
+  const q='[out:json][timeout:60];relation["route"="tram"](52.40,13.20,52.62,13.65);out geom;';
+  for(const url of MIRRORS){
+    try{
+      const ac=new AbortController(),t=setTimeout(()=>ac.abort(),30000);
+      const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"data="+encodeURIComponent(q),signal:ac.signal});clearTimeout(t);
+      if(!r.ok)throw new Error(url+" "+r.status);
+      const d=await r.json(),seen=new Set(),ways=[];
+      (d.elements||[]).forEach(rel=>{const ref=rel.tags&&rel.tags.ref;
+        (rel.members||[]).forEach(m=>{if(m.type!=="way"||!m.geometry||seen.has(m.ref))return;seen.add(m.ref);ways.push([m.geometry.map(g=>[g.lat,g.lon]),col(ref)])})});
+      if(!ways.length)throw new Error("empty result from "+url);
+      try{localStorage.setItem("tramRoutes2",JSON.stringify(ways))}catch{}
+      return ways;
+    }catch(e){console.warn("Overpass:",e.message)}
   }
-  const seen=new Set(),ways=[];map.createPane("tracks").style.zIndex=350;
-  data.elements.forEach(rel=>{const ref=rel.tags&&rel.tags.ref;
-    rel.members.forEach(m=>{if(m.type!=="way"||!m.geometry||seen.has(m.ref))return;seen.add(m.ref);ways.push([m.geometry.map(g=>[g.lat,g.lon]),col(ref)])})});
+  return [];
+}
+async function fromRadar(){
+  const q=new URLSearchParams({...BOX,results:512,duration:30,frames:1,polylines:true,suburban:false,subway:false,bus:false,ferry:false,express:false,regional:false});
+  for(const b of CONFIG.bases){
+    try{
+      const r=await fetch(b+"/radar?"+q);if(!r.ok)throw new Error(b+" "+r.status);
+      const j=await r.json(),seen=new Set(),ways=[];
+      (j.movements||[]).filter(m=>m.line&&m.line.product==="tram"&&m.polyline).forEach(m=>{
+        const pts=[];((m.polyline.features)||[]).forEach(f=>{const g=f.geometry;if(!g)return;
+          if(g.type==="Point")pts.push([g.coordinates[1],g.coordinates[0]]);
+          else if(g.type==="LineString")g.coordinates.forEach(c=>pts.push([c[1],c[0]]))});
+        if(pts.length<2)return;
+        const k=m.line.name+"|"+pts.length+"|"+pts[0]+"|"+pts[pts.length-1];
+        if(seen.has(k))return;seen.add(k);ways.push([pts,col(m.line.name)])});
+      if(ways.length)return ways;
+    }catch(e){console.warn("Radar routes:",e.message)}
+  }
+  return [];
+}
+function drawWays(ways){
+  map.createPane("tracks").style.zIndex=350;
   ways.forEach(w=>L.polyline(w[0],{color:dark.matches?"#15181c":"#fff",weight:7,opacity:.9,pane:"tracks",interactive:false}).addTo(map));
   ways.forEach(w=>L.polyline(w[0],{color:w[1],weight:4,opacity:.9,pane:"tracks",interactive:false}).addTo(map));
 }
-drawRoutes().catch(()=>{});
+async function drawRoutes(){
+  let ways=await fromOverpass();
+  if(!ways.length)ways=await fromRadar();
+  if(ways.length)drawWays(ways);else console.warn("No tram route geometry could be loaded");
+}
+drawRoutes().catch(e=>console.warn(e));
 
 /* ---- live trams ---- */
 const live=new Map();let liveOK=false,fails=0;
