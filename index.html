@@ -71,33 +71,41 @@ async function fromOverpass(){
   }
   return [];
 }
-async function fromRadar(){
-  const q=new URLSearchParams({...BOX,results:512,duration:30,frames:1,polylines:true,suburban:false,subway:false,bus:false,ferry:false,express:false,regional:false});
-  for(const b of CONFIG.bases){
-    try{
-      const r=await fetch(b+"/radar?"+q);if(!r.ok)throw new Error(b+" "+r.status);
-      const j=await r.json(),seen=new Set(),ways=[];
-      (j.movements||[]).filter(m=>m.line&&m.line.product==="tram"&&m.polyline).forEach(m=>{
-        const pts=[];((m.polyline.features)||[]).forEach(f=>{const g=f.geometry;if(!g)return;
-          if(g.type==="Point")pts.push([g.coordinates[1],g.coordinates[0]]);
-          else if(g.type==="LineString")g.coordinates.forEach(c=>pts.push([c[1],c[0]]))});
-        if(pts.length<2)return;
-        const k=m.line.name+"|"+pts.length+"|"+pts[0]+"|"+pts[pts.length-1];
-        if(seen.has(k))return;seen.add(k);ways.push([pts,col(m.line.name)])});
-      if(ways.length)return ways;
-    }catch(e){console.warn("Radar routes:",e.message)}
-  }
-  return [];
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+map.createPane("tracks").style.zIndex=350;
+const trackLayer=L.layerGroup().addTo(map);
+function drawAll(ways){
+  trackLayer.clearLayers();
+  ways.forEach(w=>L.polyline(w[0],{color:dark.matches?"#15181c":"#fff",weight:7,opacity:.9,pane:"tracks",interactive:false}).addTo(trackLayer));
+  ways.forEach(w=>L.polyline(w[0],{color:w[1],weight:4,opacity:.9,pane:"tracks",interactive:false}).addTo(trackLayer));
 }
-function drawWays(ways){
-  map.createPane("tracks").style.zIndex=350;
-  ways.forEach(w=>L.polyline(w[0],{color:dark.matches?"#15181c":"#fff",weight:7,opacity:.9,pane:"tracks",interactive:false}).addTo(map));
-  ways.forEach(w=>L.polyline(w[0],{color:w[1],weight:4,opacity:.9,pane:"tracks",interactive:false}).addTo(map));
+/* full route of each line/direction: one trip per line+direction, with its complete polyline */
+async function fromTrips(draw){
+  const q=new URLSearchParams({...BOX,results:512,duration:30,frames:1,polylines:false,suburban:false,subway:false,bus:false,ferry:false,express:false,regional:false});
+  let base,movs=[];
+  for(const b of CONFIG.bases){
+    try{const r=await fetch(b+"/radar?"+q);if(!r.ok)throw new Error(b+" "+r.status);
+      const j=await r.json();movs=(j.movements||[]).filter(m=>m.line&&m.line.product==="tram"&&m.tripId);
+      if(movs.length){base=b;break}}catch(e){console.warn("Radar:",e.message)}}
+  const pick=new Map();movs.forEach(m=>{const k=m.line.name+"|"+m.direction;if(!pick.has(k))pick.set(k,m)});
+  const ways=[];let n=0;
+  for(const m of pick.values()){
+    try{
+      const r=await fetch(`${base}/trips/${encodeURIComponent(m.tripId)}?polyline=true&stopovers=false&remarks=false`);
+      if(!r.ok){console.warn("Trip:",r.status);continue}
+      const j=await r.json(),pl=(j.trip||j).polyline,pts=[];
+      ((pl&&pl.features)||[]).forEach(f=>{const g=f.geometry;if(g&&g.type==="Point")pts.push([g.coordinates[1],g.coordinates[0]])});
+      if(pts.length>1){ways.push([pts,col(m.line.name)]);if(++n%4===0)draw(ways.slice())}
+    }catch(e){console.warn("Trip:",e.message)}
+    await sleep(800); // stay under the API rate limit
+  }
+  draw(ways.slice());
+  if(ways.length>5)try{localStorage.setItem("tramShapes1",JSON.stringify(ways))}catch{}
 }
 async function drawRoutes(){
-  let ways=await fromOverpass();
-  if(!ways.length)ways=await fromRadar();
-  if(ways.length)drawWays(ways);else console.warn("No tram route geometry could be loaded");
+  let cached=null;try{cached=JSON.parse(localStorage.getItem("tramShapes1")||"null")}catch{}
+  if(cached&&cached.length)drawAll(cached);else fromTrips(drawAll).catch(e=>console.warn(e));
+  fromOverpass().then(w=>{if(w.length)drawAll(w)}).catch(()=>{}); // OSM geometry replaces the shapes if it loads
 }
 drawRoutes().catch(e=>console.warn(e));
 
